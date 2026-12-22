@@ -1,0 +1,116 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+env:
+  NDK_VERSION: "28.2.13676358"
+
+jobs:
+  check:
+    uses: ./.github/workflows/ci.yml
+
+  build:
+    needs: check
+    strategy:
+      matrix:
+        include:
+          - target: aarch64-linux-android
+            os: ubuntu-22.04
+            built: libmdc.so
+            asset: libmdc-arm64-v8a.so
+            clang: aarch64-linux-android21-clang
+          - target: armv7-linux-androideabi
+            os: ubuntu-22.04
+            built: libmdc.so
+            asset: libmdc-armeabi-v7a.so
+            clang: armv7a-linux-androideabi21-clang
+          - target: x86_64-linux-android
+            os: ubuntu-22.04
+            built: libmdc.so
+            asset: libmdc-x86_64.so
+            clang: x86_64-linux-android21-clang
+          - target: x86_64-pc-windows-msvc
+            os: windows-2022
+            built: mdc.dll
+            asset: mdc-windows-x64.dll
+          - target: x86_64-unknown-linux-gnu
+            os: ubuntu-22.04
+            built: libmdc.so
+            asset: libmdc-linux-x64.so
+          - target: aarch64-unknown-linux-gnu
+            os: ubuntu-22.04-arm
+            built: libmdc.so
+            asset: libmdc-linux-arm64.so
+          - target: aarch64-apple-darwin
+            os: macos-14
+            built: libmdc.dylib
+            asset: libmdc-macos-arm64.dylib
+          - target: x86_64-apple-darwin
+            os: macos-14
+            built: libmdc.dylib
+            asset: libmdc-macos-x64.dylib
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install stable --profile minimal --target ${{ matrix.target }} && rustup default stable
+
+      - name: 安装 NDK
+        if: matrix.clang
+        run: |
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install "ndk;$NDK_VERSION" >/dev/null
+          bin="$ANDROID_HOME/ndk/$NDK_VERSION/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          triple="${{ matrix.target }}"
+          triple="${triple//-/_}"
+          echo "CARGO_TARGET_${triple^^}_LINKER=$bin/${{ matrix.clang }}" >> "$GITHUB_ENV"
+          echo "NDK_BIN=$bin" >> "$GITHUB_ENV"
+
+      - run: cargo build --release --target ${{ matrix.target }}
+
+      - name: 校验 Android 产物
+        if: matrix.clang
+        run: |
+          so="target/${{ matrix.target }}/release/${{ matrix.built }}"
+          symbols="$("$NDK_BIN/llvm-nm" -D --defined-only "$so")"
+          for name in mdc_abi_version mdc_session_open mdc_session_decrypt mdc_audio_length mdc_session_close \
+            Java_com_lin0721_linmusic_core_player_decrypt_NativeDecryptBridge_{abiVersion,open,lastOpenError,decrypt,audioLength,close}; do
+            grep -qE " T ${name}$" <<<"$symbols" || { echo "缺少导出 $name"; exit 1; }
+          done
+          aligns="$("$NDK_BIN/llvm-readelf" -lW "$so" | awk '$1 == "LOAD" {print $NF}' | sort -u)"
+          [[ "$aligns" == "0x4000" ]] || { echo "LOAD 段未按 16KB 对齐: $aligns"; exit 1; }
+
+      - run: mkdir dist && cp "target/${{ matrix.target }}/release/${{ matrix.built }}" "dist/${{ matrix.asset }}"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.asset }}
+          path: dist/${{ matrix.asset }}
+          if-no-files-found: error
+
+  publish:
+    needs: build
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: 生成目录条目
+        env:
+          MIN_APP_VERSION: ${{ vars.MIN_APP_VERSION }}
+        run: |
+          python3 scripts/make_manifest.py --dir dist --tag "$GITHUB_REF_NAME" --repo ShuiGongYU/fuck-qq \
+            --min-app-version "$MIN_APP_VERSION" --output component.json
+      - name: 创建 Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$GITHUB_REF_NAME" dist/* component.json --title "$GITHUB_REF_NAME" --generate-notes --verify-tag
