@@ -47,11 +47,11 @@ jobs:
             built: libmdc.so
             asset: libmdc-linux-arm64.so
           - target: aarch64-apple-darwin
-            os: macos-14
+            os: macos-latest
             built: libmdc.dylib
             asset: libmdc-macos-arm64.dylib
           - target: x86_64-apple-darwin
-            os: macos-14
+            os: macos-latest
             built: libmdc.dylib
             asset: libmdc-macos-x64.dylib
     runs-on: ${{ matrix.os }}
